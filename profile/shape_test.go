@@ -192,9 +192,96 @@ func TestShapeSignatureDeterminism(t *testing.T) {
 	}
 }
 
+// observeMasks runs masks that a caller computed, such as the typed
+// tokens of Excel cells, through a fresh tracker and returns its
+// signature. Every value counts as one rune long.
+func observeMasks(masks ...string) ShapeSignature {
+	var tr ShapeTracker
+	for _, m := range masks {
+		tr.ObserveMask(m, 1)
+	}
+	return tr.Signature()
+}
+
+// TestSignless: a "-" or "+" that starts the value and that a digit
+// follows drops out. In a typed token the value starts after the kind
+// word. A sign anywhere else stays.
+func TestSignless(t *testing.T) {
+	want := map[string]string{
+		"-9,9":        "9,9",
+		"number -9.9": "number 9.9",
+		"+9":          "9",
+		"9-9-9":       "9-9-9",
+		"A-9":         "A-9",
+		"-A":          "-A",
+		"A_-9":        "A_-9",
+		"-":           "-",
+		"":            "",
+	}
+	for mask, signlessMask := range want {
+		if got := signless(mask); got != signlessMask {
+			t.Errorf("signless(%q) = %q, want %q", mask, got, signlessMask)
+		}
+	}
+}
+
+// TestFoldedKeepsTheOverflowBucket: the fold merges signed and unsigned
+// masks but leaves the overflow bucket on top with its count, so a
+// flooded column still has no dominant.
+func TestFoldedKeepsTheOverflowBucket(t *testing.T) {
+	flooded := ShapeSignature{
+		Masks: []MaskCount{
+			{Mask: overflowMask, Count: 50},
+			{Mask: "-9", Count: 3},
+			{Mask: "9", Count: 2},
+		},
+		LengthMin: 1,
+		LengthMax: 6,
+	}
+
+	got := flooded.folded()
+
+	want := ShapeSignature{
+		Masks: []MaskCount{
+			{Mask: overflowMask, Count: 50},
+			{Mask: "9", Count: 5},
+		},
+		DominantShare: 0,
+		LengthMin:     1,
+		LengthMax:     6,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("folded() = %+v, want %+v", got, want)
+	}
+	if flooded.DriftsFrom(observeAll("P-1", "P-2")) {
+		t.Error("a flooded signature must never report drift")
+	}
+}
+
+// TestFoldedSumsSignedMasks: the fold sums the counts of masks that
+// differ only by a leading sign and recomputes the dominant share. Four
+// of five values share "9,9" after the fold, a share of 0.8.
+func TestFoldedSumsSignedMasks(t *testing.T) {
+	got := observeAll("-12,5", "-3,25", "7,5", "1,5", "x").folded()
+
+	want := ShapeSignature{
+		Masks:         []MaskCount{{Mask: "9,9", Count: 4}, {Mask: "A", Count: 1}},
+		DominantShare: 0.8,
+		LengthMin:     1,
+		LengthMax:     5,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("folded() = %+v, want %+v", got, want)
+	}
+	if empty := observeAll().folded(); !reflect.DeepEqual(empty, observeAll()) {
+		t.Errorf("folded() of an empty signature = %+v, want it unchanged", empty)
+	}
+}
+
 func TestDriftsFrom(t *testing.T) {
 	ids := observeAll("P-600", "P-601", "P-602", "P-603")              // dominant A-9
 	names := observeAll("Kullager djupspar", "Drivrem bred", "Axel x") // dominant A_A
+	amounts := observeAll("1234,56", "99,5", "7,25")                   // dominant 9,9
 	cases := []struct {
 		name               string
 		observed, baseline ShapeSignature
@@ -215,6 +302,21 @@ func TestDriftsFrom(t *testing.T) {
 		},
 		{"empty baseline never drifts", ids, observeAll(), false},
 		{"empty observed never drifts", observeAll(), ids, false},
+		{
+			"negative amounts turned positive stay quiet",
+			amounts, observeAll("-1234,56", "-99,5", "-7,25", "-0,5", "12,5"), false,
+		},
+		{
+			"negative number cells turned positive stay quiet",
+			observeMasks("number 9.9", "number 9.9", "number 9.9"),
+			observeMasks("number -9.9", "number -9.9", "number -9.9"), false,
+		},
+		{
+			"half signed amounts swapped to letters drifts",
+			observeAll("x", "y", "z"), observeAll("-1,5", "-2,5", "3,5", "4,5"), true,
+		},
+		{"dates swapped to integers drifts", observeAll("1", "22", "333"), observeAll("2026-06-07", "2026-06-08"), true},
+		{"plus signs on integers stay quiet", observeAll("+1", "+22", "+333"), observeAll("1", "22", "333"), false},
 	}
 	for _, c := range cases {
 		if got := c.observed.DriftsFrom(c.baseline); got != c.want {
