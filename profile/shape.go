@@ -139,23 +139,34 @@ func (t *ShapeTracker) Signature() ShapeSignature {
 	if t.overflow > 0 {
 		masks = append(masks, MaskCount{Mask: overflowMask, Count: t.overflow})
 	}
+	sortMasks(masks)
+	return ShapeSignature{
+		Masks:         masks,
+		DominantShare: dominantShare(masks, t.total),
+		LengthMin:     t.lenMin,
+		LengthMax:     t.lenMax,
+	}
+}
+
+// sortMasks sorts masks by count descending and then by mask, so equal
+// input gives equal output.
+func sortMasks(masks []MaskCount) {
 	slices.SortFunc(masks, func(a, b MaskCount) int {
 		if a.Count != b.Count {
 			return b.Count - a.Count
 		}
 		return strings.Compare(a.Mask, b.Mask)
 	})
+}
 
-	share := 0.0
-	if t.total > 0 && len(masks) > 0 && masks[0].Mask != overflowMask {
-		share = math.Round(float64(masks[0].Count)/float64(t.total)*100) / 100
+// dominantShare returns the share of total that the first of the sorted
+// masks holds, rounded to two decimals. It returns zero when total is
+// zero or the overflow bucket is on top.
+func dominantShare(masks []MaskCount, total int) float64 {
+	if total == 0 || masks[0].Mask == overflowMask {
+		return 0
 	}
-	return ShapeSignature{
-		Masks:         masks,
-		DominantShare: share,
-		LengthMin:     t.lenMin,
-		LengthMax:     t.lenMax,
-	}
+	return math.Round(float64(masks[0].Count)/float64(total)*100) / 100
 }
 
 // Contract copies the signature into the data-only contract type, so a
@@ -188,6 +199,45 @@ func ShapeFromContract(s contract.ShapeSignature) ShapeSignature {
 	}
 }
 
+// signless returns the mask without a "-" or "+" that starts the value
+// and that a digit follows. So "-9,9" reads as "9,9" and "+9" reads as
+// "9". The value starts at index 0, or after the first space of a typed token
+// such as "number -9.9". FormatMask turns every space of a value into
+// "_", so only a typed token holds a space.
+func signless(mask string) string {
+	start := strings.IndexByte(mask, ' ') + 1
+	value := mask[start:]
+	if len(value) >= 2 && (value[0] == '-' || value[0] == '+') && value[1] == '9' {
+		return mask[:start] + value[1:]
+	}
+	return mask
+}
+
+// folded returns the signature with the masks that differ only by a
+// leading sign merged into their signless mask. The masks sort as
+// Signature sorts them, and folded recomputes the dominant share from
+// the counts. The overflow bucket keeps its name and count. An empty
+// signature stays as it is.
+func (s ShapeSignature) folded() ShapeSignature {
+	if len(s.Masks) == 0 {
+		return s
+	}
+	counts := make(map[string]int, len(s.Masks))
+	total := 0
+	for _, m := range s.Masks {
+		counts[signless(m.Mask)] += m.Count
+		total += m.Count
+	}
+	masks := make([]MaskCount, 0, len(counts))
+	for m, c := range counts {
+		masks = append(masks, MaskCount{Mask: m, Count: c})
+	}
+	sortMasks(masks)
+	s.Masks = masks
+	s.DominantShare = dominantShare(masks, total)
+	return s
+}
+
 // dominant returns the signature's clear dominant mask, or false when
 // the column has none: no values, an overflow bucket on top, or a
 // share below the floor.
@@ -206,9 +256,11 @@ func (s ShapeSignature) dominant() (string, bool) {
 // differ, or when the observed dominant never appeared in the baseline
 // at all. Rare new masks, length shifts, and share wobble stay quiet
 // on purpose; a false positive parks a run and erodes trust in the
-// signal.
+// signal. A leading sign is no change of shape, so "-9,9" and "9,9"
+// count as one mask.
 func (s ShapeSignature) DriftsFrom(baseline ShapeSignature) bool {
-	observed, ok := s.dominant()
+	baseline = baseline.folded()
+	observed, ok := s.folded().dominant()
 	if !ok {
 		return false
 	}
