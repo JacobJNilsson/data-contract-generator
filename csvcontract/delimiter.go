@@ -27,12 +27,12 @@ func detectDelimiterFromBytes(content []byte) rune {
 	}
 
 	bestDelim := rune(',')
-	bestScore := 0
+	bestScore, bestFields := 0, 0
 
 	for _, delim := range delimiterCandidates {
-		score := scoreDelimiter(lines, delim)
-		if score > bestScore {
-			bestScore = score
+		score, fields := scoreDelimiter(lines, delim)
+		if score > bestScore || (score == bestScore && score > 0 && fields > bestFields) {
+			bestScore, bestFields = score, fields
 			bestDelim = rune(delim)
 		}
 	}
@@ -40,55 +40,67 @@ func detectDelimiterFromBytes(content []byte) rune {
 	return bestDelim
 }
 
-// scoreDelimiter counts how many lines agree on the most common field
-// count when split by the given delimiter. A higher score means more
-// consistency. Returns 0 if the delimiter produces only 1 field per line
-// (meaning it doesn't actually appear).
-func scoreDelimiter(lines [][]byte, delim byte) int {
+// scoreDelimiter returns the number of lines that share the most common
+// field count for the delimiter, and that field count. Lines with one field
+// never count. Equally common field counts resolve to the larger one.
+func scoreDelimiter(lines [][]byte, delim byte) (score, fields int) {
 	counts := map[int]int{}
 	for _, line := range lines {
-		n := countFields(line, delim)
-		counts[n]++
-	}
-
-	// If every line has the same field count, return that count of lines
-	// (perfect consistency). But if that count is 1, the delimiter doesn't
-	// actually appear in the data -- return 0.
-	if len(counts) == 1 {
-		for fieldCount, lineCount := range counts {
-			if fieldCount <= 1 {
-				return 0
-			}
-			return lineCount
+		if n := fieldsOnLine(line, delim); n > 1 {
+			counts[n]++
 		}
 	}
-
-	best := 0
-	for _, c := range counts {
-		if c > best {
-			best = c
+	for n, lineCount := range counts {
+		if lineCount > score || (lineCount == score && n > fields) {
+			score, fields = lineCount, n
 		}
 	}
-	return best
+	return score, fields
+}
+
+// fieldsOnLine counts the fields of one line. A comma between two digits is
+// a decimal comma, and it does not count when another candidate splits the line.
+func fieldsOnLine(line []byte, delim byte) int {
+	if delim != ',' {
+		return countFields(line, delim)
+	}
+	for _, other := range delimiterCandidates[1:] {
+		if countFields(line, other) > 1 {
+			return countFieldsWhere(line, delim, true)
+		}
+	}
+	return countFields(line, delim)
 }
 
 // countFields counts the number of fields in a line split by the delimiter,
 // respecting double-quoted fields.
 func countFields(line []byte, delim byte) int {
+	return countFieldsWhere(line, delim, false)
+}
+
+// countFieldsWhere is countFields that can also skip a delimiter between two
+// ASCII digits.
+func countFieldsWhere(line []byte, delim byte, skipBetweenDigits bool) int {
 	if len(line) == 0 {
 		return 0
 	}
 	count := 1
 	inQuotes := false
-	for _, b := range line {
-		if b == '"' {
+	for i, b := range line {
+		switch {
+		case b == '"':
 			inQuotes = !inQuotes
-		} else if b == delim && !inQuotes {
+		case b == delim && !inQuotes:
+			if skipBetweenDigits && i > 0 && i+1 < len(line) && isDigit(line[i-1]) && isDigit(line[i+1]) {
+				continue
+			}
 			count++
 		}
 	}
 	return count
 }
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 // splitLines splits raw bytes into lines, trimming \r and ignoring
 // trailing empty lines. It does not split on \n inside quoted fields.
